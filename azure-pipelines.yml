@@ -9,8 +9,12 @@
 #
 # Build: on the noble debbuild container, straight dpkg-buildpackage from the
 #        debian/ packaging carried on this branch (from debian/sid).
-# Release (f-ubuntu only): add to avari-debs-dev and republish the v8-integration
-#        channel, under the shared aptly flock (re-entrant scripts, no re-label).
+# Release, under the shared aptly flock (re-entrant scripts, no re-label), same
+#        branch routing as Azure-Pipeline-Templates stage-release-aptly (TEN-9077):
+#          main           -> avari-debs-staging, republish 'candidate'
+#          integration/*  -> avari-debs-dev,     republish 'v8-integration'
+#        master is the untouched upstream mirror and is build-only. (main was cut
+#        from the retired f-ubuntu line, 33df5a3f, for v8.0 - TEN-9076.)
 #
 # Prerequisites (one-time, in the AZDO project this pipeline runs in):
 #   * Pipeline permitted to use the 'avari-repo-deploy-key' Secure File.
@@ -19,7 +23,8 @@
 trigger:
   branches:
     include:
-    - f-ubuntu
+    - main
+    - integration/*
     - master
 
 pr: none
@@ -62,12 +67,12 @@ stages:
       displayName: Publish .deb artifact
 
 - stage: Release
-  displayName: Release mstpd to aptly (dev / v8-integration)
+  displayName: Release mstpd to aptly (main -> candidate, integration/* -> v8-integration)
   dependsOn: Build
-  # Only the integration branch publishes; master is build-only. Gate on the
+  # Only main and integration/* publish; master is build-only. Gate on the
   # STAGE, never on the DownloadSecureFile task (it runs pre-job, before any
   # in-stage variable exists).
-  condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'f-ubuntu'))
+  condition: and(succeeded(), or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), startsWith(variables['Build.SourceBranch'], 'refs/heads/integration/')))
   jobs:
   - job: Release
     displayName: aptly add + promote
@@ -89,17 +94,22 @@ stages:
         HOST="$(repoUser)@$(repoHost)"
         DEB="$(find "$(Pipeline.Workspace)/debs" -name 'mstpd_*_amd64.deb' | head -1)"
         [ -n "$DEB" ] || { echo "##[error]no mstpd .deb in artifact"; exit 1; }
+        case "$(Build.SourceBranch)" in
+          refs/heads/main)          REPO=staging; CHANNEL=candidate ;;
+          refs/heads/integration/*) REPO=dev;     CHANNEL=v8-integration ;;
+          *) echo "##[error]not a release branch: $(Build.SourceBranch)"; exit 1 ;;
+        esac
         TAG="mstpd-$(Build.BuildNumber)"; TAG="${TAG//[^A-Za-z0-9._-]/_}"
-        echo "releasing $(basename "$DEB") as snapshot dev-rel-$TAG -> v8-integration"
+        echo "releasing $(basename "$DEB") as snapshot $REPO-rel-$TAG -> $CHANNEL"
         ssh $SSHOPTS "$HOST" "rm -rf /tmp/rel-$TAG && mkdir -p /tmp/rel-$TAG"
         scp $SSHOPTS "$DEB" "$HOST:/tmp/rel-$TAG/"
         # One atomic critical section: add to the dev pool + republish the channel
         # under the shared aptly lock. Keep mstpd's native version (no re-label).
         # The avari-repo-* scripts are re-entrant under AVARI_APTLY_LOCK_HELD, so
         # they run under this outer lock without deadlocking.
-        ssh $SSHOPTS "$HOST" "sudo flock -w 600 /var/lock/avari-aptly.lock env AVARI_APTLY_LOCK_HELD=1 bash -s -- '$TAG'" <<'REMOTE'
-        avari-repo-add dev "$1" /tmp/rel-"$1"/*.deb && avari-repo-promote v8-integration "dev-rel-$1"
+        ssh $SSHOPTS "$HOST" "sudo flock -w 600 /var/lock/avari-aptly.lock env AVARI_APTLY_LOCK_HELD=1 bash -s -- '$TAG' '$REPO' '$CHANNEL'" <<'REMOTE'
+        avari-repo-add "$2" "$1" /tmp/rel-"$1"/*.deb && avari-repo-promote "$3" "$2-rel-$1"
         REMOTE
         ssh $SSHOPTS "$HOST" "rm -rf /tmp/rel-$TAG"
-        echo "released mstpd to avari-debs-dev; v8-integration republished."
-      displayName: aptly add + promote (dev / v8-integration)
+        echo "released mstpd to avari-debs-$REPO; $CHANNEL republished."
+      displayName: aptly add + promote (by branch)
